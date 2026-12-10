@@ -1,30 +1,29 @@
 """
-Signal-only trading bot: sends BUY/SELL alerts to Telegram. It NEVER places trades.
+Signal-only bot (no trading). Sends BUY/SELL alerts to Telegram.
+Works with the existing GitHub workflow (signals.yml):
+  python signal_bot.py --test   -> sends a test message
+  python signal_bot.py --once   -> scans all markets once (also the default)
 
-Rules (same as SignalScanner.mq5), evaluated on the last CLOSED 15m candle:
-  BUY : close > EMA200, EMA9 crosses above EMA21, RSI between 40 and 70
-  SELL: close < EMA200, EMA9 crosses below EMA21, RSI between 30 and 60
-  Skipped when volatility is dead (ATR < 0.8 x its 50-bar average).
-  SL = 1.5 x ATR, TP = 2.25 x ATR.
-
-Setup:
-  pip install yfinance pandas requests
-  export TELEGRAM_TOKEN="123456:ABC..."     (from @BotFather)
-  export TELEGRAM_CHAT_ID="123456789"       (your chat id)
-  python signal_bot.py --test               (sends a test message)
-  python signal_bot.py                      (runs forever)
+Rules (last CLOSED 15m candle):
+  BUY : EMA50 > EMA200, RSI crosses up through 42, ADX >= 23
+  SELL: EMA50 < EMA200, RSI crosses down through 58, ADX >= 23
+  SL = 1.5 x ATR, TP = 3.0 x ATR (1:2)
 """
 import os
 import sys
 import time
 
+import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
-# Display name -> Yahoo Finance ticker. Gold uses futures (GC=F), so prices
-# differ slightly from your broker's XAUUSD spot price.
-SYMBOLS = {
+# Secrets (the old name TELEGRAM_BOT_TOKEN also works)
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()  # optional
+
+YF_SYMBOLS = {
     "XAUUSD": "GC=F",
     "BTCUSD": "BTC-USD",
     "GBPUSD": "GBPUSD=X",
@@ -32,160 +31,196 @@ SYMBOLS = {
     "ETHUSD": "ETH-USD",
 }
 
-INTERVAL = "15m"
-PERIOD = "10d"
-TREND_EMA, FAST_EMA, SLOW_EMA = 200, 9, 21
-RSI_N = 14
-RSI_BUY = (40, 70)
-RSI_SELL = (30, 60)
-ATR_N, ATR_AVG = 14, 50
-MIN_ATR_RATIO = 0.8
-SL_ATR, TP_ATR = 1.5, 2.25
-POLL_SECONDS = 60
-MAX_SIGNAL_AGE_MIN = 30  # ignore signals from stale bars (e.g. after weekend gaps)
+TD_SYMBOLS = {
+    "XAUUSD": "XAU/USD",
+    "BTCUSD": "BTC/USD",
+    "GBPUSD": "GBP/USD",
+    "EURUSD": "EUR/USD",
+    "ETHUSD": "ETH/USD",
+}
 
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-
-
-def ema(s, n):
-    return s.ewm(span=n, adjust=False).mean()
+TIMEFRAME = "15m"
+TD_INTERVAL = "15min"
+LOOKBACK = "15d"
+MIN_ADX = 23.0
+ATR_SL_MULT = 1.5
+ATR_TP_MULT = 3.0  # 1 : 2 risk-to-reward
+MAX_SIGNAL_AGE_MIN = 29  # runs are 15 min apart, so each candle is alerted about once
 
 
-def rsi(close, n):
-    d = close.diff()
-    gain = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    loss = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    return 100 - 100 / (1 + rs)
+def fetch_from_twelvedata(pair: str):
+    symbol = TD_SYMBOLS.get(pair)
+    if not TWELVEDATA_API_KEY or not symbol:
+        return None
+    params = {
+        "symbol": symbol,
+        "interval": TD_INTERVAL,
+        "outputsize": 260,
+        "timezone": "UTC",
+        "apikey": TWELVEDATA_API_KEY,
+    }
+    resp = requests.get("https://api.twelvedata.com/time_series", params=params, timeout=15)
+    resp.raise_for_status()
+    values = resp.json().get("values")
+    if not values:
+        return None
+    df = pd.DataFrame(values)
+    df["datetime"] = pd.to_datetime(df["datetime"]).dt.tz_localize("UTC")
+    df = df.sort_values("datetime").set_index("datetime")
+    for col in ("Open", "High", "Low", "Close"):
+        df[col] = pd.to_numeric(df[col.lower()], errors="coerce")
+    return df[["Open", "High", "Low", "Close"]].dropna()
 
 
-def atr(df, n):
-    pc = df["Close"].shift(1)
-    tr = pd.concat(
-        [df["High"] - df["Low"], (df["High"] - pc).abs(), (df["Low"] - pc).abs()],
-        axis=1,
-    ).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
-
-
-def fmt(x):
-    return f"{x:.5f}" if x < 10 else f"{x:.2f}"
-
-
-def send(text):
-    print(text, flush=True)
-    if not TOKEN or not CHAT_ID:
-        print("(Telegram not configured: printed only)")
-        return
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": text},
-            timeout=15,
-        )
-        if not r.ok:
-            print("Telegram error:", r.text)
-    except requests.RequestException as e:
-        print("Telegram request failed:", e)
-
-
-def evaluate(name, df):
-    """Return (bar_time, signal_or_None, status_text). Uses the last closed bar."""
-    df = df.dropna(subset=["Close"]).iloc[:-1]  # drop the still-forming candle
-    if len(df) < TREND_EMA + ATR_AVG:
-        return None, None, "not enough data"
-
-    c = df["Close"]
-    trend, fast, slow = ema(c, TREND_EMA), ema(c, FAST_EMA), ema(c, SLOW_EMA)
-    r, a = rsi(c, RSI_N), atr(df, ATR_N)
-
-    close1 = float(c.iloc[-1])
-    atr1 = float(a.iloc[-1])
-    rsi1 = float(r.iloc[-1])
-    ratio = atr1 / float(a.tail(ATR_AVG).mean())
-    bar_time = df.index[-1]
-
-    cross_up = fast.iloc[-2] <= slow.iloc[-2] and fast.iloc[-1] > slow.iloc[-1]
-    cross_down = fast.iloc[-2] >= slow.iloc[-2] and fast.iloc[-1] < slow.iloc[-1]
-    up = close1 > float(trend.iloc[-1])
-    down = close1 < float(trend.iloc[-1])
-
-    buy = up and cross_up and RSI_BUY[0] <= rsi1 <= RSI_BUY[1]
-    sell = down and cross_down and RSI_SELL[0] <= rsi1 <= RSI_SELL[1]
-    status = f"{name}: trend {'UP' if up else 'DOWN' if down else 'FLAT'} | RSI {rsi1:.0f} | ATR x{ratio:.2f}"
-
-    if not (buy or sell):
-        return bar_time, None, status + " | no signal"
-    if ratio < MIN_ATR_RATIO:
-        return bar_time, None, status + " | setup blocked: low volatility"
-
-    side = "BUY" if buy else "SELL"
-    sign = 1 if buy else -1
-    sl = close1 - sign * SL_ATR * atr1
-    tp = close1 + sign * TP_ATR * atr1
-    msg = (
-        f"{side} {name} M15\n"
-        f"Entry ~ {fmt(close1)}\n"
-        f"SL {fmt(sl)} | TP {fmt(tp)}\n"
-        f"RSI {rsi1:.0f} | ATR x{ratio:.2f}\n"
-        f"Price is from Yahoo (may differ from your broker). Check before trading."
-    )
-    return bar_time, msg, status + f" | {side} signal"
-
-
-def run_once():
-    """One scan of all symbols, then exit. Used by the scheduled GitHub run."""
-    for name, ticker in SYMBOLS.items():
+def fetch_ohlcv(pair: str) -> pd.DataFrame:
+    if TWELVEDATA_API_KEY:
         try:
-            df = yf.Ticker(ticker).history(
-                period=PERIOD, interval=INTERVAL, auto_adjust=False
-            )
-            bar_time, msg, status = evaluate(name, df)
-        except Exception as e:
-            print(f"{name}: data error: {e}")
-            continue
-        print(status, flush=True)
-        if msg and bar_time is not None:
-            age_min = (pd.Timestamp.now(tz=bar_time.tzinfo) - bar_time).total_seconds() / 60
-            if age_min <= 29:  # runs are 15 min apart, so each bar is alerted about once
-                send(msg)
+            td_df = fetch_from_twelvedata(pair)
+            if td_df is not None and len(td_df) >= 215:
+                return td_df
+        except Exception as exc:
+            print(f"[{pair}] TwelveData failed, using Yahoo: {exc}")
+    df = yf.download(YF_SYMBOLS[pair], period=LOOKBACK, interval=TIMEFRAME, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df[["Open", "High", "Low", "Close"]].dropna()
 
 
-def main():
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["EMA_50"] = out["Close"].ewm(span=50, adjust=False).mean()
+    out["EMA_200"] = out["Close"].ewm(span=200, adjust=False).mean()
+
+    delta = out["Close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out["RSI"] = 100 - (100 / (1 + rs))
+
+    high, low = out["High"], out["Low"]
+    prev_close = out["Close"].shift()
+    tr = pd.concat(
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+    ).max(axis=1)
+    out["ATR"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+    atr_safe = out["ATR"].replace(0, np.nan)
+    plus_di = 100 * pd.Series(plus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+    minus_di = 100 * pd.Series(minus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).abs()
+    out["ADX"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+    return out
+
+
+def evaluate_pair(pair: str):
+    df = fetch_ohlcv(pair)
+    if df.empty or len(df) < 215:
+        print(f"{pair}: not enough data")
+        return None
+
+    df = add_indicators(df)
+    prev = df.iloc[-3]
+    curr = df.iloc[-2]  # last CLOSED candle (the final row is still forming)
+    candle_ts = df.index[-2]
+    if candle_ts.tzinfo is None:
+        candle_ts = candle_ts.tz_localize("UTC")
+
+    close = float(curr["Close"])
+    ema50, ema200 = float(curr["EMA_50"]), float(curr["EMA_200"])
+    rsi_prev, rsi_curr = float(prev["RSI"]), float(curr["RSI"])
+    atr, adx = float(curr["ATR"]), float(curr["ADX"])
+
+    if any(np.isnan(x) for x in (close, ema50, ema200, rsi_prev, rsi_curr, atr, adx)):
+        print(f"{pair}: indicator data incomplete")
+        return None
+
+    trend = "UP" if ema50 > ema200 else "DOWN"
+    print(f"{pair}: trend {trend} | RSI {rsi_curr:.0f} | ADX {adx:.0f}")
+
+    if atr <= 0 or adx < MIN_ADX:
+        return None
+
+    decimals = 2 if pair in ("XAUUSD", "BTCUSD", "ETHUSD") else 5
+    signal = None
+    if ema50 > ema200 and rsi_prev < 42 and rsi_curr >= 42:
+        signal = "BUY"
+        sl = close - ATR_SL_MULT * atr
+        tp = close + ATR_TP_MULT * atr
+    elif ema50 < ema200 and rsi_prev > 58 and rsi_curr <= 58:
+        signal = "SELL"
+        sl = close + ATR_SL_MULT * atr
+        tp = close - ATR_TP_MULT * atr
+    if not signal:
+        return None
+
+    age_min = (pd.Timestamp.now(tz="UTC") - candle_ts).total_seconds() / 60
+    if age_min > MAX_SIGNAL_AGE_MIN:
+        print(f"{pair}: {signal} setup is old ({age_min:.0f} min), skipped")
+        return None
+
+    risk, reward = abs(close - sl), abs(tp - close)
+    return {
+        "pair": pair,
+        "signal": signal,
+        "entry": round(close, decimals),
+        "sl": round(sl, decimals),
+        "tp": round(tp, decimals),
+        "rr": round(reward / risk, 2) if risk > 0 else 0.0,
+        "rsi": round(rsi_curr, 1),
+        "adx": round(adx, 1),
+        "candle_time": str(candle_ts),
+    }
+
+
+def send_text(text: str, markdown: bool = False) -> None:
+    print(text, flush=True)
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("(Telegram secrets missing: printed only)")
+        return
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text}
+    if markdown:
+        payload["parse_mode"] = "Markdown"
+    r = requests.post(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+        json=payload,
+        timeout=15,
+    )
+    if not r.ok:
+        print("Telegram error:", r.text)
+
+
+def send_alert(s: dict) -> None:
+    badge = "🟢" if s["signal"] == "BUY" else "🔴"
+    source = "TwelveData" if TWELVEDATA_API_KEY else "Yahoo"
+    msg = (
+        f"{badge} *{s['signal']} {s['pair']}* ({TIMEFRAME})\n\n"
+        f"• *Entry:* `{s['entry']}`\n"
+        f"• *SL:* `{s['sl']}`\n"
+        f"• *TP:* `{s['tp']}` (1:{s['rr']} R:R)\n"
+        f"• *RSI (14):* {s['rsi']} | *ADX (14):* {s['adx']}\n"
+        f"• *Feed:* {source} | *Bar:* `{s['candle_time']}`\n\n"
+        f"_Check the price, spread and session on your broker before entering._"
+    )
+    send_text(msg, markdown=True)
+
+
+def main() -> None:
     if "--test" in sys.argv:
-        send("Signal bot test: Telegram is working.")
-        return
-    if "--once" in sys.argv:
-        run_once()
+        send_text("Signal bot test: Telegram is working.")
         return
 
-    last_bar = {}
-    print("Signal bot running. Ctrl+C to stop.")
-    while True:
-        for name, ticker in SYMBOLS.items():
-            try:
-                df = yf.Ticker(ticker).history(
-                    period=PERIOD, interval=INTERVAL, auto_adjust=False
-                )
-                bar_time, msg, status = evaluate(name, df)
-            except Exception as e:  # network/data hiccup: try again next loop
-                print(f"{name}: data error: {e}")
-                continue
-
-            if bar_time is None or last_bar.get(name) == bar_time:
-                continue
-            first_pass = name not in last_bar
-            last_bar[name] = bar_time
-            print(status, flush=True)
-
-            if msg:
-                age_min = (pd.Timestamp.now(tz=bar_time.tzinfo) - bar_time).total_seconds() / 60
-                if age_min <= MAX_SIGNAL_AGE_MIN + 15:
-                    send(msg)
-                elif first_pass:
-                    print(f"{name}: skipped stale signal on startup")
-        time.sleep(POLL_SECONDS)
+    for pair in YF_SYMBOLS:
+        try:
+            setup = evaluate_pair(pair)
+            if setup:
+                send_alert(setup)
+                time.sleep(1)
+        except Exception as exc:
+            print(f"[{pair}] Error: {exc}")
 
 
 if __name__ == "__main__":
